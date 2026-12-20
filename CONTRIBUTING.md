@@ -38,7 +38,7 @@ Thank you for your interest in contributing! We welcome contributions from every
    ```bash
    python -m venv venv
    source venv/bin/activate  # On Windows: venv\Scripts\activate
-   pip install -r requirements.txt
+   pip install -r requirements.txt -r requirements-dev.txt
    ```
 
 4. **Make your changes**
@@ -49,8 +49,9 @@ Thank you for your interest in contributing! We welcome contributions from every
 
 5. **Run tests**
    ```bash
-   pytest
+   python -m pytest -q
    ```
+   The suite needs no network, no MongoDB and no Meta credentials. It uses an in-memory MongoDB (`mongomock-motor`) and a fake Meta server (`tests/fake_meta.py`), and `tests/conftest.py` sets fake credentials. Never call the live Meta API from a test, and never put real tokens in code, tests or `.env.example`.
 
 6. **Commit your changes**
    ```bash
@@ -87,6 +88,7 @@ Thank you for your interest in contributing! We welcome contributions from every
 ## 📖 Documentation
 
 - Update README.md if you change functionality
+- A new setting in `app/config.py` must also appear in `.env.example` and in the README configuration tables (`tests/test_env_docs.py` checks this)
 - Add docstrings to new functions/classes
 - Update API documentation if needed
 

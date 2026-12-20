@@ -4,10 +4,11 @@ import hashlib
 import hmac
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.config import settings
+from app.services import events
 from app.services.message_handler import MessageHandler
 from app.utils.logger import logger
 
@@ -31,38 +32,44 @@ async def verify_webhook(
 
 
 @router.post("")
-async def receive_message(request: Request):
+async def receive_message(request: Request, background_tasks: BackgroundTasks):
     raw_body = await request.body()
-    if settings.WHATSAPP_APP_SECRET or settings.ENVIRONMENT == "production":
-        signature = request.headers.get("X-Hub-Signature-256")
-        if not verify_signature(raw_body, signature):
-            logger.warning("Rejected webhook with invalid X-Hub-Signature-256")
-            raise HTTPException(status_code=403, detail="Invalid webhook signature")
-
+    if not _signature_accepted(raw_body, request.headers.get("X-Hub-Signature-256")):
+        raise HTTPException(status_code=403, detail="Invalid webhook signature")
     try:
         body = await request.json()
     except ValueError:
         logger.warning("Ignoring webhook with invalid JSON")
         return JSONResponse(content={"status": "ok"}, status_code=200)
-
     if not isinstance(body, dict) or body.get("object") not in (None, "whatsapp_business_account"):
         logger.info("Ignoring unsupported webhook object")
         return JSONResponse(content={"status": "ok"}, status_code=200)
-
     try:
-        for entry in body.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                for message in value.get("messages", []):
-                    await message_handler.process_message(message, value)
-                for status in value.get("statuses", []):
-                    await message_handler.process_status(status)
-                if value.get("errors"):
-                    logger.warning("Webhook contained Meta errors: %s", _safe_error_summary(value["errors"]))
-    except Exception:
-        logger.error("Error processing webhook event", exc_info=True)
-
+        event_id, needs_processing = await events.persist_event(raw_body, body)
+    except Exception as error:
+        # Not stored: answer 5xx so Meta redelivers the event.
+        logger.error("Could not persist webhook event: %s", type(error).__name__)
+        return JSONResponse(content={"status": "unavailable"}, status_code=503)
+    if needs_processing:
+        background_tasks.add_task(events.process_event, event_id)
     return JSONResponse(content={"status": "ok"}, status_code=200)
+
+
+def _signature_accepted(raw_body: bytes, signature: Optional[str]) -> bool:
+    """
+    Decide whether a POST may be processed. With an app secret configured the
+    signature is always verified. Without one, requests are accepted only when
+    ALLOW_UNSIGNED_WEBHOOKS is set (local development and tests).
+    """
+    if settings.WHATSAPP_APP_SECRET:
+        if verify_signature(raw_body, signature):
+            return True
+        logger.warning("Rejected webhook with invalid X-Hub-Signature-256")
+        return False
+    if settings.ALLOW_UNSIGNED_WEBHOOKS:
+        return True
+    logger.error("Rejected webhook: WHATSAPP_APP_SECRET is not set and unsigned webhooks are not allowed")
+    return False
 
 
 def verify_signature(payload: bytes, signature: Optional[str]) -> bool:
@@ -76,15 +83,3 @@ def verify_signature(payload: bytes, signature: Optional[str]) -> bool:
         settings.WHATSAPP_APP_SECRET.encode(), payload, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected_digest, provided_digest)
-
-
-def _safe_error_summary(errors: list) -> list:
-    return [
-        {
-            "code": error.get("code"),
-            "title": error.get("title"),
-            "message": error.get("message"),
-        }
-        for error in errors
-        if isinstance(error, dict)
-    ]

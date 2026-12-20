@@ -1,0 +1,21 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "9876543210",
+      "time": 1674864290,
+      "changes": [
+        {
+          "field": "message_template_quality_update",
+          "value": {
+            "previous_quality_score": "GREEN",
+            "new_quality_score": "YELLOW",
+            "message_template_id": 806312974732579,
+            "message_template_name": "welcome_template",
+            "message_template_language": "en-US"
+          }
+        }
+      ]
+    }
+  ]
+}

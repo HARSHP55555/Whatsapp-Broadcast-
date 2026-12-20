@@ -18,6 +18,12 @@ class FakeDatabase:
         self.saved.append(message)
         return message["message_id"]
 
+    async def complete_message(self, message_id):
+        pass
+
+    async def release_message(self, message_id):
+        pass
+
 
 class FakeWhatsApp:
     def __init__(self):

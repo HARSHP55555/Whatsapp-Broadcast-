@@ -1,20 +1,33 @@
 """WhatsApp Cloud API client."""
 
 import asyncio
+import random
 from typing import Dict, List, Optional
 
 import aiohttp
 
-from app.config import get_whatsapp_api_url, settings
+from app.config import settings
+from app.services import meta_errors
+from app.services.alerts import send_alert
 from app.utils.logger import logger
+
+_MAX_RETRY_DELAY_SECONDS = 120.0
 
 
 class WhatsAppAPIError(Exception):
     """A safe representation of a failed Meta API request."""
 
-    def __init__(self, status: int, error: Dict):
+    def __init__(
+        self,
+        status: int,
+        error: Dict,
+        retry_after: Optional[float] = None,
+    ):
         self.status = status
         self.error = error
+        self.code = error.get("code")
+        self.subcode = error.get("error_subcode")
+        self.retry_after = retry_after
         super().__init__(
             f"Meta API request failed: HTTP {status}, "
             f"code={error.get('code')}, type={error.get('type')}, "
@@ -22,16 +35,51 @@ class WhatsAppAPIError(Exception):
         )
 
 
+async def _sleep(seconds: float) -> None:
+    """Backoff sleep, kept separate so tests can replace it."""
+    await asyncio.sleep(seconds)
+
+
 class WhatsAppService:
     """Service for interacting with WhatsApp Cloud API."""
 
-    def __init__(self):
-        self.api_url = get_whatsapp_api_url()
-        self.headers = {
-            "Authorization": f"Bearer {settings.WHATSAPP_API_TOKEN}",
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        token: Optional[str] = None,
+        api_version: Optional[str] = None,
+    ):
+        self._base_url_override = base_url
+        self._token_override = token
+        self._api_version_override = api_version
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    @property
+    def base_url(self) -> str:
+        return (self._base_url_override or settings.WHATSAPP_API_BASE_URL).rstrip("/")
+
+    @property
+    def api_version(self) -> str:
+        return self._api_version_override or settings.WHATSAPP_API_VERSION
+
+    @property
+    def token(self) -> str:
+        """The access token, read on every request so rotation needs no restart."""
+        return self._token_override or settings.WHATSAPP_API_TOKEN
+
+    @property
+    def api_url(self) -> str:
+        return (
+            f"{self.base_url}/{self.api_version}/"
+            f"{settings.WHATSAPP_PHONE_NUMBER_ID}"
+        )
+
+    @property
+    def headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
         }
-        self._session: Optional[aiohttp.ClientSession] = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or getattr(self._session, "closed", False):
@@ -139,13 +187,19 @@ class WhatsAppService:
         template_name: str,
         language_code: str = "en_US",
         components: Optional[List[Dict]] = None,
+        biz_opaque_callback_data: Optional[str] = None,
     ) -> dict:
         template = {"name": template_name, "language": {"code": language_code}}
         if components:
             template["components"] = components
-        return await self._send_request(
-            self._message_payload(to, "template", template)
-        )
+        payload = self._message_payload(to, "template", template)
+        if biz_opaque_callback_data:
+            payload["biz_opaque_callback_data"] = biz_opaque_callback_data
+        return await self.post_message(payload)
+
+    async def post_message(self, payload: dict) -> dict:
+        """POST a ready-made payload to /{phone_number_id}/messages."""
+        return await self._send_request(payload)
 
     async def mark_as_read(self, message_id: str) -> dict:
         payload = {
@@ -157,40 +211,138 @@ class WhatsAppService:
 
     async def subscribe_waba(self) -> dict:
         """Subscribe this app to the configured WABA as an explicit admin action."""
-        url = (
-            f"{settings.WHATSAPP_API_BASE_URL}/{settings.WHATSAPP_API_VERSION}/"
-            f"{settings.WHATSAPP_BUSINESS_ACCOUNT_ID}/subscribed_apps"
+        return await self.graph_post(
+            f"{settings.WHATSAPP_BUSINESS_ACCOUNT_ID}/subscribed_apps", json={}
         )
-        return await self._send_request({}, url=url)
+
+    async def graph_get(self, path: str, params: Optional[dict] = None) -> dict:
+        """GET a Graph API path such as ``{waba_id}/message_templates``."""
+        return await self._request("get", self._graph_url(path), params=params)
+
+    async def graph_post(
+        self,
+        path: str,
+        json: Optional[dict] = None,
+        data=None,
+        headers: Optional[dict] = None,
+    ) -> dict:
+        """POST to a Graph API path with a JSON body or raw ``data``."""
+        return await self._request(
+            "post", self._graph_url(path), json=json, data=data, headers=headers
+        )
+
+    async def graph_delete(self, path: str, params: Optional[dict] = None) -> dict:
+        """DELETE a Graph API path."""
+        return await self._request("delete", self._graph_url(path), params=params)
 
     async def _send_request(self, payload: dict, url: Optional[str] = None) -> dict:
         request_url = url or f"{self.api_url}/messages"
+        return await self._request("post", request_url, json=payload)
+
+    def _graph_url(self, path: str) -> str:
+        return f"{self.base_url}/{self.api_version}/{path.lstrip('/')}"
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        json: Optional[dict] = None,
+        data=None,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+    ) -> dict:
+        """
+        Run one Meta API call.
+
+        Only errors that ``classify_meta_error`` calls THROTTLE are retried.
+        A 5xx or a timeout is raised to the caller, because retrying a send
+        can deliver the message twice.
+        """
         session = await self._get_session()
+        kwargs: Dict = {}
+        if json is not None:
+            kwargs["json"] = json
+        if data is not None:
+            kwargs["data"] = data
+        if params:
+            kwargs["params"] = params
         for attempt in range(settings.WHATSAPP_API_MAX_RETRIES + 1):
+            request_headers = {"Authorization": f"Bearer {self.token}"}
+            if json is not None:
+                request_headers["Content-Type"] = "application/json"
+            request_headers.update(headers or {})
             try:
-                async with session.post(
-                    request_url, json=payload, headers=self.headers
+                async with getattr(session, method)(
+                    url, headers=request_headers, **kwargs
                 ) as response:
-                    response_data = await response.json(content_type=None)
-                    if 200 <= response.status < 300:
-                        return response_data
-                    error = (
-                        response_data.get("error", {})
-                        if isinstance(response_data, dict)
-                        else {}
-                    )
-                    self._log_meta_error(response.status, error)
-                    retryable = response.status in {429, 500, 502, 503, 504}
-                    if not retryable or attempt >= settings.WHATSAPP_API_MAX_RETRIES:
-                        raise WhatsAppAPIError(response.status, error)
+                    status = response.status
+                    retry_after = self._parse_retry_after(response)
+                    try:
+                        response_data = await response.json(content_type=None)
+                    except (ValueError, aiohttp.ContentTypeError):
+                        # Not JSON (for example an HTML gateway page).
+                        logger.error("Meta API returned a non-JSON response")
+                        if status < 500 and status != 429:
+                            status = 502
+                        error: Dict = {}
+                    else:
+                        if 200 <= status < 300:
+                            return response_data
+                        error = (
+                            response_data.get("error", {})
+                            if isinstance(response_data, dict)
+                            else {}
+                        )
+                        if not isinstance(error, dict):
+                            error = {}
             except asyncio.TimeoutError:
                 logger.error("Meta API request timed out")
                 raise
             except aiohttp.ClientError as exc:
                 logger.error("Meta API request failed: %s", type(exc).__name__)
                 raise
-            await asyncio.sleep(2 ** attempt)
+            self._log_meta_error(status, error)
+            outcome = meta_errors.classify_meta_error(
+                error.get("code"), status, error.get("error_subcode")
+            )
+            if outcome.kind == meta_errors.AUTH:
+                await send_alert(
+                    "critical",
+                    "WhatsApp API authentication failed",
+                    f"HTTP {status} code={error.get('code')}. "
+                    "The access token is expired or invalid.",
+                )
+            if (
+                outcome.kind != meta_errors.THROTTLE
+                or attempt >= settings.WHATSAPP_API_MAX_RETRIES
+            ):
+                raise WhatsAppAPIError(status, error, retry_after=retry_after)
+            await _sleep(self._retry_delay(attempt, outcome, retry_after))
         raise RuntimeError("Meta API retry loop exited unexpectedly")
+
+    @staticmethod
+    def _retry_delay(
+        attempt: int,
+        outcome: meta_errors.MetaErrorClass,
+        retry_after: Optional[float],
+    ) -> float:
+        """Exponential backoff with jitter. ``Retry-After`` is a lower bound."""
+        base = max(outcome.defer_seconds, 1) * (2 ** attempt)
+        delay = base * random.uniform(1.0, 1.5)
+        if retry_after is not None:
+            delay = max(delay, retry_after)
+        return min(delay, _MAX_RETRY_DELAY_SECONDS)
+
+    @staticmethod
+    def _parse_retry_after(response) -> Optional[float]:
+        headers = getattr(response, "headers", None)
+        if not headers:
+            return None
+        try:
+            value = float(headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
 
     @staticmethod
     def _message_payload(to: str, message_type: str, content: dict) -> dict:

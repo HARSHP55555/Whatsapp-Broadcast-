@@ -122,3 +122,104 @@ def test_valid_signature_accepted(monkeypatch):
         headers={"X-Hub-Signature-256": f"sha256={digest}"},
     )
     assert response.status_code == 200
+
+
+# --- Event pipeline behavior -------------------------------------------------
+import httpx
+import pytest
+
+from app.models.schemas import COL_WEBHOOK_EVENTS
+from app.services import events
+from app.services.database import Database
+
+
+@pytest.fixture(autouse=True)
+def _unsigned_webhooks_for_local_tests(monkeypatch):
+    """Existing tests post unsigned bodies; a developer .env must not change that."""
+    monkeypatch.setattr(settings, "WHATSAPP_APP_SECRET", None)
+    monkeypatch.setattr(settings, "ALLOW_UNSIGNED_WEBHOOKS", True)
+
+
+def _message_body(message_id="wamid-pipeline"):
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [{"changes": [{"value": {"messages": [{"id": message_id, "type": "text"}]}}]}],
+    }
+
+
+def _async_client():
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.asyncio
+async def test_unsigned_webhook_rejected_without_flag_or_secret(monkeypatch):
+    handler = RecordingHandler()
+    monkeypatch.setattr(webhook, "message_handler", handler)
+    monkeypatch.setattr(settings, "ALLOW_UNSIGNED_WEBHOOKS", False)
+    async with _async_client() as http:
+        response = await http.post("/webhook", json=_message_body())
+    assert response.status_code == 403
+    assert handler.messages == []
+    assert await Database.collection(COL_WEBHOOK_EVENTS).count_documents({}) == 0
+
+
+@pytest.mark.asyncio
+async def test_unsigned_webhook_accepted_with_flag_and_stored_as_done(monkeypatch):
+    handler = RecordingHandler()
+    monkeypatch.setattr(webhook, "message_handler", handler)
+    async with _async_client() as http:
+        response = await http.post("/webhook", json=_message_body())
+    assert response.status_code == 200
+    event = await Database.collection(COL_WEBHOOK_EVENTS).find_one({})
+    assert event["state"] == "done"
+    assert handler.messages[0]["id"] == "wamid-pipeline"
+
+
+@pytest.mark.asyncio
+async def test_flag_does_not_bypass_signature_when_secret_is_set(monkeypatch):
+    handler = RecordingHandler()
+    monkeypatch.setattr(webhook, "message_handler", handler)
+    monkeypatch.setattr(settings, "WHATSAPP_APP_SECRET", "app-secret")
+    async with _async_client() as http:
+        response = await http.post("/webhook", json=_message_body())
+    assert response.status_code == 403
+    assert handler.messages == []
+
+
+@pytest.mark.asyncio
+async def test_persist_failure_returns_503_so_meta_redelivers(monkeypatch):
+    handler = RecordingHandler()
+    monkeypatch.setattr(webhook, "message_handler", handler)
+
+    async def broken_persist(raw_body, payload):
+        raise RuntimeError("mongodb://admin:hunter2@db down")
+
+    monkeypatch.setattr(events, "persist_event", broken_persist)
+    async with _async_client() as http:
+        response = await http.post("/webhook", json=_message_body())
+    assert response.status_code == 503
+    assert "hunter2" not in response.text
+    assert handler.messages == []
+
+
+@pytest.mark.asyncio
+async def test_handler_failure_still_acknowledges_and_keeps_event_for_retry(monkeypatch):
+    class FailingHandler(RecordingHandler):
+        async def process_message(self, message, value):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(webhook, "message_handler", FailingHandler())
+    async with _async_client() as http:
+        response = await http.post("/webhook", json=_message_body())
+    assert response.status_code == 200
+    event = await Database.collection(COL_WEBHOOK_EVENTS).find_one({})
+    assert event["state"] == "failed"
+    assert event["last_error"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_is_acknowledged_and_not_stored():
+    async with _async_client() as http:
+        response = await http.post("/webhook", content=b"not json")
+    assert response.status_code == 200
+    assert await Database.collection(COL_WEBHOOK_EVENTS).count_documents({}) == 0
